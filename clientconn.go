@@ -332,7 +332,7 @@ func (cc *ClientConn) addTraceEvent(msg string) {
 			Severity: channelz.CtInfo,
 		}
 	}
-	channelz.AddTraceEvent(logger, cc.channelz, 0, ted)
+	channelz.AddTraceEvent(logger, cc.channelz, 1, ted)
 }
 
 type idler ClientConn
@@ -356,10 +356,25 @@ func (cc *ClientConn) exitIdleMode() (err error) {
 	}
 	cc.mu.Unlock()
 
+	// Set state to CONNECTING before building the name resolver
+	// so the channel does not remain in IDLE.
+	cc.csMgr.updateState(connectivity.Connecting)
+
 	// This needs to be called without cc.mu because this builds a new resolver
 	// which might update state or report error inline, which would then need to
 	// acquire cc.mu.
 	if err := cc.resolverWrapper.start(); err != nil {
+		// If resolver creation fails, treat it like an error reported by the
+		// resolver before any valid udpates. Set channel's state to
+		// TransientFailure, and set an erroring picker with the resolver build
+		// error. For channels created with `NewClient`, the error will be
+		// returned as part of any subsequent RPCs.  For channels created with
+		// `Dial`, the error will be returned by `Dial`.
+		logger.Warningf("Failed to start resolver: %v", err)
+		defer cc.firstResolveEvent.Fire()
+		cc.maybeApplyDefaultServiceConfig()
+		cc.balancerWrapper.resolverError(err)
+		cc.csMgr.updateState(connectivity.TransientFailure)
 		return err
 	}
 
